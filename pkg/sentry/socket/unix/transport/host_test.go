@@ -16,6 +16,7 @@ package transport
 
 import (
 	"errors"
+	"os"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -286,4 +287,82 @@ func TestHostSenderRecvPasscred(t *testing.T) {
 			recv('c', 0)
 		})
 	}
+}
+
+// TestHostSenderRecvCapsRights verifies that Recv closes host FDs beyond
+// RecvArgs.NumRights and reports the truncation. Without SO_PASSCRED, Linux
+// can deliver extra FDs into the space Recv reserves for SCM_CREDENTIALS.
+func TestHostSenderRecvCapsRights(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name  string
+		stype int
+	}{
+		{"stream", unix.SOCK_STREAM},
+		{"seqpacket", unix.SOCK_SEQPACKET},
+		{"dgram", unix.SOCK_DGRAM},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fds, err := unix.Socketpair(unix.AF_UNIX, tc.stype, 0)
+			if err != nil {
+				t.Fatalf("Socketpair failed: %v", err)
+			}
+			defer unix.Close(fds[1])
+			ep, serr := NewSCMSender(fds[0], &waiter.Queue{}, "test-addr")
+			if serr != nil {
+				unix.Close(fds[0])
+				t.Fatalf("NewSCMSender failed: %v", serr)
+			}
+			// ep holds two references, and the last Release closes fds[0].
+			defer ep.Release(ctx)
+			defer ep.Release(ctx)
+			if err := ep.Init(); err != nil {
+				t.Fatalf("Init failed: %v", err)
+			}
+
+			before := countFDsFor(t, fds[1])
+			// Send three rights and ask for one.
+			if err := unix.Sendmsg(fds[1], []byte{'a'}, unix.UnixRights(fds[1], fds[1], fds[1]), nil, 0); err != nil {
+				t.Fatalf("Sendmsg failed: %v", err)
+			}
+			buf := make([]byte, 8)
+			out, _, serr := ep.Recv(ctx, [][]byte{buf}, RecvArgs{NumRights: 1})
+			if serr != nil {
+				t.Fatalf("Recv failed: %v", serr)
+			}
+			if !out.ControlTrunc {
+				t.Errorf("Recv with extra rights did not set ControlTrunc")
+			}
+			rights, ok := out.Control.Rights.(*SCMRights)
+			if !ok || len(rights.FDs) != 1 {
+				t.Fatalf("Recv rights = %+v, want one FD", out.Control.Rights)
+			}
+			rights.Release(ctx)
+			if after := countFDsFor(t, fds[1]); after != before {
+				t.Errorf("FDs for the sent socket after Recv = %d, want %d: extra rights were not closed", after, before)
+			}
+		})
+	}
+}
+
+// countFDsFor returns the number of FDs open in this process that refer to
+// the same file as fd.
+func countFDsFor(t *testing.T, fd int) int {
+	t.Helper()
+	var want unix.Stat_t
+	if err := unix.Fstat(fd, &want); err != nil {
+		t.Fatalf("Fstat failed: %v", err)
+	}
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatalf("ReadDir(/proc/self/fd) failed: %v", err)
+	}
+	n := 0
+	for _, e := range entries {
+		var st unix.Stat_t
+		if unix.Stat("/proc/self/fd/"+e.Name(), &st) == nil && st.Dev == want.Dev && st.Ino == want.Ino {
+			n++
+		}
+	}
+	return n
 }
