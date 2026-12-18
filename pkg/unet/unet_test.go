@@ -765,6 +765,35 @@ func TestExtractFDsClosesPidfd(t *testing.T) {
 	}
 }
 
+// TestExtractFDsClosesPidfdThread verifies that ExtractFDs returns the
+// SCM_RIGHTS FDs and closes the FD in an SCM_PIDFD_THREAD message, which Linux
+// sends when SO_PASSPIDFD_THREAD is set.
+func TestExtractFDsClosesPidfdThread(t *testing.T) {
+	var p [2]int
+	if err := unix.Pipe(p[:]); err != nil {
+		t.Fatalf("Pipe failed: %v", err)
+	}
+	defer unix.Close(p[1])
+
+	// An SCM_RIGHTS message with one FD has the same layout as
+	// SCM_PIDFD_THREAD, so build one carrying p[0] and change its type.
+	pidfdThread := unix.UnixRights(p[0])
+	binary.NativeEndian.PutUint32(pidfdThread[unix.SizeofCmsghdr-4:], scmPIDFDThread)
+	cm := ControlMessage(append(unix.UnixRights(3), pidfdThread...))
+
+	got, err := cm.ExtractFDs()
+	if err != nil {
+		t.Fatalf("ExtractFDs failed: %v", err)
+	}
+	if want := []int{3}; !slices.Equal(got, want) {
+		t.Errorf("ExtractFDs = %v, want %v", got, want)
+	}
+	if _, err := unix.FcntlInt(uintptr(p[0]), unix.F_GETFD, 0); err != unix.EBADF {
+		unix.Close(p[0])
+		t.Errorf("SCM_PIDFD_THREAD FD %d still open after ExtractFDs: fcntl error = %v, want EBADF", p[0], err)
+	}
+}
+
 func benchmarkSendRecv(b *testing.B, packet bool) {
 	server, client, err := SocketPair(packet)
 	if err != nil {
